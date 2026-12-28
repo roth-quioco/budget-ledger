@@ -207,8 +207,11 @@ export function yearReport(db, all, ids) {
 }
 
 /** A budget holding only the given year. Its first month keeps the balances carried in from the year before. */
-export function onlyYear(db, year) {
-  const ids = monthIds(db).filter(i => i.startsWith(year)), all = computeAll(db);
+export const onlyYear = (db, year) => onlyMonths(db, i => i.startsWith(year));
+/** Everything from one month onwards. */
+export const fromMonth = (db, start) => onlyMonths(db, i => i >= start);
+function onlyMonths(db, keep) {
+  const ids = monthIds(db).filter(keep), all = computeAll(db);
   const out = structuredClone({ ...db, months: Object.fromEntries(ids.map(i => [i, db.months[i]])) });
   if (ids.length) out.months[ids[0]].openOverride = { ...all[ids[0]].open };
   return out;

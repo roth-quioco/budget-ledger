@@ -1,7 +1,7 @@
 import { readXlsx } from './xlsx.js';
 import { toWorkbook } from './export.js';
 import { sheetHtml, select as selectCell, move as moveCell, current as currentCell } from './sheet.js';
-import { r2, uid, monthName, shiftMonth, SECTIONS, monthIds, rowAmount, rowPosts, isPending, computeAll, blankMonth, rollMonth, defaultRepeat, importSheets, itemName, yearReport, onlyYear, mergeMonths } from './model.js';
+import { r2, uid, monthName, shiftMonth, SECTIONS, monthIds, rowAmount, rowPosts, isPending, computeAll, blankMonth, rollMonth, defaultRepeat, importSheets, itemName, yearReport, onlyYear, fromMonth, mergeMonths } from './model.js';
 
 const KEY = 'budget-ledger', $ = s => document.querySelector(s);
 const main = $('#main'), dlg = $('#dlg'), toast = $('#toast');
@@ -232,7 +232,7 @@ const VIEWS = {
     <section class="sheet"><header><h2>Backup</h2></header>
       ${item(`Save a ${backupYear()} backup`, `Your budget is stored only on this device. ${b ? `Last backup: ${esc(b)}.` : 'No backup yet.'}`, '<button class="btn pri" data-act="backup">Save backup</button>')}
       ${item('Restore a backup', 'Updates the months in the file. Other months stay.', '<button class="btn" data-act="restore">Choose file</button>')}
-      ${item('Import from Excel', 'Updates the months in the file. Other months stay.', '<button class="btn" data-act="import">Choose file</button>')}
+      ${item('Import from Excel', 'Choose the month and year to start from. Other months stay.', '<button class="btn" data-act="import">Choose file</button>')}
       ${item(`Save ${backupYear()} as Excel`, 'One sheet per month with formulas, laid out like your workbook.', '<button class="btn" data-act="excel">Save Excel file</button>')}
       ${otherMonths().length ? item('Save all years as Excel', `Every month from ${monthName(monthIds(db)[0])} to ${monthName(monthIds(db).at(-1))}. Use this to move to another device.`, '<button class="btn" data-act="excelAll">Save all years</button>') : ''}</section>
     <section class="sheet"><header><h2>Accounts in ${monthName(cur)}</h2><button class="btn sm" data-act="acct" aria-label="Add account">${ADD}</button></header>
@@ -247,7 +247,7 @@ function render() {
   if (!db) {
     $('#nav').innerHTML = '';
     main.innerHTML = `<div class="start"><img src="icons/icon-192.png" alt=""><h1>Your budget workbook, as an app</h1>
-      <p>Choose your Excel file to bring in every month. It is read on this device and is not uploaded anywhere.</p>
+      <p>Choose your Excel file, then the month to start from. It is read on this device and is not uploaded anywhere.</p>
       <button class="btn pri" data-act="import">Import from Excel</button><button class="btn" data-act="restore">Restore a backup</button><button class="btn" data-act="fresh">Start empty</button>
       ${isIOS() && !isInstalled() ? '<div class="warn"><p><b>On iPhone or iPad, add the app to your Home Screen first.</b> The Home Screen app keeps its own data, so import your budget there.</p><button class="btn" data-act="install">Show steps</button></div>' : ''}</div>`;
     return;
@@ -556,12 +556,46 @@ async function saveWorkbook(everything) {
     return name;
   } catch (x) { say(`No Excel file was saved and nothing was changed: ${x.message}.`); return null; }
 }
-function confirmReplace(next, summary, note = '') {
+const MONTHS = new Intl.DateTimeFormat('en', { month: 'long' });
+/** Puts imported months in the app. Months that are not in the file stay. */
+function putMonths(next, summary) {
+  const stay = db && monthIds(db).some(i => !next.months[i]);
+  if (commit(summary, () => { db = stay ? mergeMonths(db, next) : next; cur = null; view = 'month'; })) navigator.storage?.persist?.();
+}
+function confirmReplace(next, summary) {
   const stay = db ? monthIds(db).filter(i => !next.months[i]) : [];
-  const go = () => { if (commit(summary, () => { db = stay.length ? mergeMonths(db, next) : next; cur = null; view = 'month'; })) navigator.storage?.persist?.(); };
-  if (!db && !note) return go();
-  const what = !db ? '' : stay.length ? ` These months will replace the same months in the app. The other ${stay.length} (${yearList(stay)}) stay as they are.` : ' They will replace everything in the app.';
-  openForm({ title: db ? 'Update the budget in the app?' : 'Check before importing', save: db ? 'Update' : 'Import', body: `<p>${esc(summary)}.${what}</p>${note}`, onSave: go });
+  const go = () => putMonths(next, summary);
+  if (!db) return go();
+  const what = stay.length ? ` These months will replace the same months in the app. The other ${stay.length} (${yearList(stay)}) stay as they are.` : ' They will replace everything in the app.';
+  openForm({ title: 'Update the budget in the app?', save: 'Update', body: `<p>${esc(summary)}.${what}</p>`, onSave: go });
+}
+/** Excel import: choose the first month to bring in. Its opening balances carry over what came before. */
+function importFrom(file, diffs) {
+  const ids = monthIds(file), years = [...new Set(ids.map(i => i.slice(0, 4)))], open = computeAll(file);
+  const months = y => ids.filter(i => i.startsWith(y)).map(i => [i.slice(5), MONTHS.format(new Date(+y, +i.slice(5) - 1))]);
+  const startOf = f => `${f.year}-${f.month}`, count = n => `${n} month${n === 1 ? '' : 's'}`;
+  openForm({
+    title: 'Import from Excel', save: 'Import',
+    body: `<fieldset><legend>Start from</legend><div class="pair">${select('Month', 'month', months(years[0]), ids[0].slice(5))}${select('Year', 'year', years, years[0])}</div></fieldset><div id="impNote" aria-live="polite"></div>`,
+    setup: form => {
+      const el = form.elements, note = () => {
+        const start = startOf({ year: el.year.value, month: el.month.value }), use = ids.filter(i => i >= start), stay = db ? monthIds(db).filter(i => !use.includes(i)) : [], off = diffs.filter(d => d.id >= start);
+        form.querySelector('#impNote').innerHTML = `<p><b>${count(use.length)}, ${use.length > 1 ? `${monthName(start)} to ${monthName(use.at(-1))}` : monthName(start)}.</b> ${start === ids[0] ? 'This is everything in the file.' : `${count(ids.length - use.length)} before that will be skipped. ${monthName(start)} opens with ${peso(open[start].openTotal)}, carried over from the earlier months.`}</p>
+          ${db ? `<p>${stay.length ? `These replace the same months in the app. The other ${count(stay.length)} already in the app (${yearList(stay)}) stay as they are.` : 'These replace everything in the app.'}</p>` : ''}
+          ${off.length ? `<p><b>Closing balances that do not match the sheet: ${off.length}</b><br>${off.slice(0, 5).map(d => esc(`${monthName(d.id)}, ${d.account}: sheet ${peso(d.sheet)}, app ${peso(d.app)}`)).join('<br>')}</p>` : ''}`;
+      };
+      el.year.onchange = el.month.onchange = e => {
+        if (e.target === el.year) {
+          const list = months(el.year.value), was = el.month.value;
+          el.month.innerHTML = list.map(([k, t]) => `<option value="${k}">${t}</option>`).join('');
+          el.month.value = list.some(x => x[0] === was) ? was : list[0][0];
+        }
+        note();
+      };
+      note();
+    },
+    onSave: f => { const next = fromMonth(file, startOf(f)); putMonths(next, `${count(monthIds(next).length)} from Excel`); },
+  });
 }
 $('#xlsx').onchange = async e => {
   const file = e.target.files[0];
@@ -569,10 +603,9 @@ $('#xlsx').onchange = async e => {
   say('Reading the workbook…');
   try {
     const { db: next, diffs } = importSheets(await readXlsx(await file.arrayBuffer()));
-    const n = monthIds(next).length;
-    if (!n) throw new Error('No monthly sheets found. Sheets should be named like "Dec 2026".');
+    if (!monthIds(next).length) throw new Error('No monthly sheets found. Sheets should be named like "Dec 2026".');
     toast.textContent = '';
-    confirmReplace(next, `${n} months from Excel`, diffs.length ? `<p><b>Closing balances that do not match the sheet: ${diffs.length}</b><br>${diffs.slice(0, 5).map(d => esc(`${monthName(d.id)}, ${d.account}: sheet ${peso(d.sheet)}, app ${peso(d.app)}`)).join('<br>')}</p>` : '');
+    importFrom(next, diffs);
   } catch (x) { say(`Could not import: ${x.message}`); }
   e.target.value = '';
 };

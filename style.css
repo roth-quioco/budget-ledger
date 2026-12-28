@@ -134,6 +134,9 @@ fieldset { border: 0; padding: 0; margin: 0 0 14px; min-width: 0; }
 .seg span { display: grid; place-items: center; min-height: 44px; padding: 4px 8px; text-align: center; }
 .seg input:checked + span { background: var(--brand); color: var(--on-brand); font-weight: 650; }
 .seg input:focus-visible + span { outline: 3px solid var(--s1); outline-offset: -4px; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pair .f { margin: 0; }
+.pair .f > span { font-weight: 400; color: var(--ink2); }
 .split { display: grid; grid-template-columns: 1fr 76px 104px; gap: 8px; align-items: center; margin-bottom: 8px; }
 .split span { overflow-wrap: anywhere; }
 .acts { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
