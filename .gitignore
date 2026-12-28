@@ -1,0 +1,4 @@
+# Never commit real budget data
+*.xlsx
+*.csv
+budget-backup-*.json
