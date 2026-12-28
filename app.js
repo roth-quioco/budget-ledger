@@ -1,9 +1,10 @@
 import { readXlsx } from './xlsx.js';
 import { toWorkbook } from './export.js';
 import { sheetHtml, select as selectCell, move as moveCell, current as currentCell } from './sheet.js';
+import { syncOnce, checkRepo, makeCode, openCode } from './sync.js';
 import { r2, uid, monthName, shiftMonth, SECTIONS, monthIds, rowAmount, rowPosts, isPending, computeAll, blankMonth, rollMonth, defaultRepeat, importSheets, itemName, yearReport, onlyYear, fromMonth, mergeMonths } from './model.js';
 
-const KEY = 'budget-ledger', $ = s => document.querySelector(s);
+const KEY = 'budget-ledger', SYNC = KEY + '-sync', $ = s => document.querySelector(s);
 const main = $('#main'), dlg = $('#dlg'), toast = $('#toast');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const fmt = new Intl.NumberFormat('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -16,6 +17,7 @@ const ADD = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
 
 /* ---------- state ---------- */
+const syncMeta = () => { try { return JSON.parse(localStorage.getItem(SYNC)); } catch { return null; } };
 const load = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
 let db = load(), all = {}, view = 'month', cur = null, range = 12, asTable = false, report = 'trends', year = null, versus = null, undo = null, undoMonth = null, toastTimer;
 
@@ -35,6 +37,7 @@ function commit(msg, change) {
   try { localStorage.setItem(KEY, JSON.stringify(db)); }
   catch { db = load(); render(); say('Could not save: this device is out of storage.'); return false; }
   undo = before; undoMonth = wasOn;
+  queueSync();
   render();
   say(msg, before !== null);
   return true;
@@ -184,6 +187,7 @@ const VIEWS = {
     const waiting = m.rows.filter(r => isPending(m, r)).length;
     const colSum = (rows, a) => r2(rows.reduce((t, r) => t + (rowPosts(m, r)[a] || 0), 0));
     return `<header class="top"><h1>Overview</h1>${picker()}</header>
+      <div id="syncNote">${syncNote()}</div>
       <section class="hero" aria-label="Summary">
         <div class="lead"><p>Total balance</p><div class="total num">${peso(c.closeTotal)}</div></div>${spark()}
         <dl class="flow"><div><dt>Money in</dt><dd class="num">${bare(flow(1))}</dd></div><div><dt>Money out</dt><dd class="num">${bare(flow(-1))}</dd></div><div><dt>Net change</dt><dd class="num">${bare(c.net)}</dd></div></dl>
@@ -228,9 +232,9 @@ const VIEWS = {
   more() {
     const m = db.months[cur], c = all[cur], b = localStorage.getItem(KEY + '-backup');
     const item = (title, note, btn) => `<div class="set"><div><b>${title}</b><br><span class="small muted">${note}</span></div>${btn}</div>`;
-    return `<header class="top"><h1>Settings</h1></header><div class="narrow">${installSheet()}${themePicker()}
+    return `<header class="top"><h1>Settings</h1></header><div class="narrow">${installSheet()}${syncSheet()}${themePicker()}
     <section class="sheet"><header><h2>Backup</h2></header>
-      ${item(`Save a ${backupYear()} backup`, `Your budget is stored only on this device. ${b ? `Last backup: ${esc(b)}.` : 'No backup yet.'}`, '<button class="btn pri" data-act="backup">Save backup</button>')}
+      ${item(`Save a ${backupYear()} backup`, `${syncMeta() ? 'Your budget is on this device and shared through GitHub.' : 'Your budget is stored only on this device.'} ${b ? `Last backup: ${esc(b)}.` : 'No backup yet.'}`, '<button class="btn pri" data-act="backup">Save backup</button>')}
       ${item('Restore a backup', 'Updates the months in the file. Other months stay.', '<button class="btn" data-act="restore">Choose file</button>')}
       ${item('Import from Excel', 'Choose the month and year to start from. Other months stay.', '<button class="btn" data-act="import">Choose file</button>')}
       ${item(`Save ${backupYear()} as Excel`, 'One sheet per month with formulas, laid out like your workbook.', '<button class="btn" data-act="excel">Save Excel file</button>')}
@@ -247,9 +251,9 @@ function render() {
   if (!db) {
     $('#nav').innerHTML = '';
     main.innerHTML = `<div class="start"><img src="icons/icon-192.png" alt=""><h1>Your budget workbook, as an app</h1>
-      <p>Choose your Excel file, then the month to start from. It is read on this device and is not uploaded anywhere.</p>
-      <button class="btn pri" data-act="import">Import from Excel</button><button class="btn" data-act="restore">Restore a backup</button><button class="btn" data-act="fresh">Start empty</button>
-      ${isIOS() && !isInstalled() ? '<div class="warn"><p><b>On iPhone or iPad, add the app to your Home Screen first.</b> The Home Screen app keeps its own data, so import your budget there.</p><button class="btn" data-act="install">Show steps</button></div>' : ''}</div>`;
+      <p>Choose your Excel file, then the month to start from. If your budget is already shared, enter a setup code from the other device instead.</p>
+      <button class="btn pri" data-act="import">Import from Excel</button><button class="btn" data-act="join">Enter a setup code</button><button class="btn" data-act="restore">Restore a backup</button><button class="btn" data-act="fresh">Start empty</button>
+      ${isIOS() && !isInstalled() ? '<div class="warn"><p><b>On iPhone or iPad, add the app to your Home Screen first.</b> The Home Screen app keeps its own data, so import your budget or enter your setup code there.</p><button class="btn" data-act="install">Show steps</button></div>' : ''}</div>`;
     return;
   }
   pickMonth();
@@ -357,8 +361,13 @@ function openForm({ title, body, save = 'Save', onSave, onDelete, danger, setup,
   const form = dlg.firstChild;
   form.onsubmit = e => {
     e.preventDefault();
-    try { onSave(Object.fromEntries(new FormData(form))); dlg.close(); }
-    catch (x) { const p = form.querySelector('.err'); p.textContent = x.message; p.hidden = false; p.scrollIntoView({ block: 'nearest' }); }
+    const go = form.querySelector('.acts .btn:last-child'), label = go.textContent;
+    const failed = x => { const p = form.querySelector('.err'); p.textContent = x.message; p.hidden = false; p.scrollIntoView({ block: 'nearest' }); };
+    let r;
+    try { r = onSave(Object.fromEntries(new FormData(form))); } catch (x) { return failed(x); }
+    if (!r?.then) return dlg.close();
+    go.disabled = true; go.textContent = 'Please wait…';
+    r.then(() => { if (form.isConnected) dlg.close(); }, failed).finally(() => { go.disabled = false; go.textContent = label; });
   };
   if (!info) form.querySelector('[data-close]').onclick = () => dlg.close();
   if (onDelete) form.querySelector('[data-del]').onclick = () => { dlg.close(); onDelete(); };
@@ -501,7 +510,7 @@ const FORMS = {
     ];
     openForm({
       title: ios ? 'Add to Home Screen' : 'Install as an app', save: 'Done', info: true, onSave: () => {},
-      body: `<ol class="steps">${steps.map(x => `<li><span>${x}</span></li>`).join('')}</ol>${ios && db ? '<div class="warn"><p><b>Your budget does not move by itself.</b> The Home Screen app keeps its own data. Save all years first, then import that file in the Home Screen app.</p><button type="button" class="btn" data-act="excelAll">Save all years</button></div>' : ''}${ios ? '<p class="small muted">If this page opened inside Messenger or Facebook, open it in Safari first.</p>' : ''}`,
+      body: `<ol class="steps">${steps.map(x => `<li><span>${x}</span></li>`).join('')}</ol>${ios && db ? '<div class="warn"><p><b>Your budget does not move by itself.</b> The Home Screen app keeps its own data. Save all years first, then import that file in the Home Screen app. If your budget is shared, enter a setup code there instead.</p><button type="button" class="btn" data-act="excelAll">Save all years</button></div>' : ''}${ios ? '<p class="small muted">If this page opened inside Messenger or Facebook, open it in Safari first.</p>' : ''}`,
     });
   },
   async erase() {
@@ -514,14 +523,14 @@ const FORMS = {
       title: 'Excel backup saved', danger: true, save: rest.length ? 'Erase all years' : 'Erase now',
       body: `<p><b>${esc(name)}</b> has your ${y} months, in the same layout as your workbook. Check that it is in your Downloads folder.</p>
         ${rest.length ? `<div class="warn"><p><b>Not in this backup: ${rest.length} months from ${yearList(rest)}.</b> Erasing removes them too, and only a file that has them can bring them back.</p><button type="button" class="btn" data-all>Save all years as well</button></div>` : ''}
-        <p>Erasing removes the whole budget from this device and cannot be undone.</p>`,
+        <p>Erasing removes the whole budget from this device and cannot be undone.${syncMeta() ? ' This device will also be disconnected. The shared budget on GitHub and your other devices are not erased.' : ''}</p>`,
       setup: form => {
         const b = form.querySelector('[data-all]');
         if (b) b.onclick = async () => { b.disabled = true; const n = await saveWorkbook(true); b.textContent = n ? `Saved ${n}` : 'Could not save. Try again'; b.disabled = !!n; };
       },
       onSave: () => {
         if (localStorage.getItem(KEY) !== kept) throw new Error('The budget changed after this backup. Cancel, then choose Erase again to save a new one.');
-        localStorage.removeItem(KEY); localStorage.removeItem(KEY + '-backup');
+        localStorage.removeItem(SYNC); localStorage.removeItem(KEY); localStorage.removeItem(KEY + '-backup');
         db = undo = cur = null; view = 'month'; render(); say(`Budget erased. Backup: ${name}`);
       },
     });
@@ -642,6 +651,131 @@ $('#json').onchange = async e => {
   e.target.value = '';
 };
 
+/* ---------- shared budget ---------- */
+let syncing = null, syncAgain = false, syncTimer, skipped = '', syncState = { s: '' };
+const syncText = () => {
+  const m = syncMeta();
+  return { busy: 'Syncing…', offline: 'Offline. Changes are kept here and sent later.', conflict: 'Waiting for you to choose which version to keep.', empty: 'The shared budget is still empty. It fills when a device with your budget syncs.' }[syncState.s]
+    || (syncState.s === 'error' ? esc(syncState.msg) : m?.at ? `Last synced ${new Date(m.at).toLocaleString('en', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.` : 'Not synced yet.');
+};
+const syncNote = () => syncMeta() && ['error', 'conflict'].includes(syncState.s) ? `<div class="note"><b>${syncState.s === 'error' ? 'Your changes are not being shared.' : 'Two devices changed the same month.'}</b> ${syncText()} <button class="btn sm" data-act="${syncState.s === 'error' && syncState.kind === 'key' ? 'connect' : 'syncnow'}">${syncState.s === 'error' ? syncState.kind === 'key' ? 'Reconnect' : 'Try again' : 'Choose'}</button></div>` : '';
+function showSync(next) {
+  syncState = next;
+  const a = $('#syncState'), b = $('#syncNote');
+  if (a) a.innerHTML = syncText();
+  if (b) b.innerHTML = syncNote();
+}
+const syncSheet = () => {
+  const m = syncMeta(), item = (t, note, btn) => `<div class="set"><div><b>${t}</b><br><span class="small muted">${note}</span></div>${btn}</div>`;
+  return `<section class="sheet"><header><h2>Shared budget</h2></header>${m
+    ? item('Shared through GitHub', `<span id="syncState" role="status">${syncText()}</span><br>${esc(m.repo)}`, '<button class="btn" data-act="syncnow">Sync now</button>')
+      + item('Add a device', 'Makes a setup code for a new phone or computer.', '<button class="btn pri" data-act="adddevice">Setup code</button>')
+      + item('Change PIN', 'Used for setup codes you make from now on.', '<button class="btn" data-act="pin">Change</button>')
+      + item('Access key', 'Replace it when it expires, then add your other devices again.', '<button class="btn" data-act="connect">Replace</button>')
+      + item('Disconnect this device', 'The budget stays here but stops syncing.', '<button class="btn bad" data-act="disconnect">Disconnect</button>')
+    : item('Use one budget on all your devices', 'First device: connect it to a private GitHub repository.', '<button class="btn pri" data-act="connect">Connect</button>')
+      + item('Already shared?', 'Enter the setup code from a connected device.', '<button class="btn" data-act="join">Enter code</button>')}</section>`;
+};
+const syncHost = manual => ({
+  fetch: (...a) => fetch(...a), meta: syncMeta, saveMeta: p => { const m = syncMeta(); if (m) localStorage.setItem(SYNC, JSON.stringify({ ...m, ...p })); },
+  getDb: () => db, check: checkBackup, busy: () => dlg.open,
+  setDb: next => {
+    localStorage.setItem(KEY, JSON.stringify(next));
+    const first = !db; db = next; undo = null; // undoing past this point would remove the other device's changes
+    if (first) { view = 'month'; navigator.storage?.persist?.(); }
+    render();
+    if (!first) say('Updated from another device');
+  },
+  choose: (list, mine, theirs) => new Promise(done => {
+    const id = JSON.stringify(list);
+    if (!manual && skipped === id) return done(null);
+    const A = computeAll(mine), B = computeAll(theirs), months = list.filter(c => c.id !== 'people').map(c => c.id).sort(), names = list.length > months.length;
+    let use = null;
+    openForm({
+      title: 'Which version do you want to keep?', save: 'Keep this version',
+      body: `<p>This device and another one both changed ${months.length > 3 ? `${months.length} months` : [...months.map(monthName), ...(names ? ['the names in Payables'] : [])].join(' and ')}. Everything else is combined for you.</p>
+        ${months.length ? `<table class="rep vs"><thead><tr><th>Closing balance</th><th>This device</th><th>Shared</th></tr></thead><tbody>${months.slice(-6).map(i => `<tr><td>${monthName(i)}</td><td class="num">${bare(A[i].closeTotal)}</td><td class="num">${bare(B[i].closeTotal)}</td></tr>`).join('')}</tbody></table>` : ''}
+        ${seg('Keep', 'use', [['mine', 'This device'], ['theirs', 'Shared']])}<p class="small muted">Changes in the other version of ${months.length === 1 ? 'that month' : 'those months'} will be replaced on every device.</p>`,
+      onSave: f => { if (!f.use) throw new Error('Choose which version to keep.'); use = f.use; },
+    });
+    dlg.addEventListener('close', () => { skipped = use ? '' : id; done(use); }, { once: true });
+  }),
+});
+function queueSync(ms = 1500) { clearTimeout(syncTimer); if (syncMeta()) syncTimer = setTimeout(runSync, ms); }
+async function runSync(manual) {
+  if (!syncMeta()) return;
+  if (syncing) { syncAgain = true; return syncing; }
+  clearTimeout(syncTimer);
+  if (manual === true || syncState.s === '') showSync({ s: 'busy' });
+  syncing = syncOnce(syncHost(manual === true)).then(r => {
+    if (r === 'ok') syncHost().saveMeta({ at: Date.now() });
+    showSync({ s: r === 'later' ? 'busy' : r });
+    if (r === 'later') syncAgain = true;
+  }, e => showSync(e.kind === 'offline' ? { s: 'offline' } : { s: 'error', kind: e.kind, msg: e.kind ? e.message : 'Something went wrong while syncing. Your changes are safe on this device.' }));
+  await syncing; syncing = null;
+  if (syncAgain) { syncAgain = false; queueSync(dlg.open ? 5000 : 1500); }
+}
+const pinOf = v => { const p = v.trim(); if (!/^\d{6,12}$/.test(p)) throw new Error('Enter a PIN of at least 6 digits.'); return p; };
+const secret = (label, name, extra = '') => field(label, name, '', `type="password" autocapitalize="off" spellcheck="false" ${extra}`);
+const pinField = label => field(label, 'pin', '', 'inputmode="numeric" maxlength="12"');
+Object.assign(FORMS, {
+  connect() {
+    const old = syncMeta(), link = (href, t) => `<a href="${href}" target="_blank" rel="noopener">${t}</a>`;
+    openForm({
+      title: old ? 'Replace the access key' : 'Connect to GitHub', save: 'Connect',
+      body: `<ol class="steps">${old ? '' : `<li><span>${link('https://github.com/new?name=budget-data&visibility=private', 'Create a repository')} named <b>budget-data</b>. Set it to <b>Private</b>.</span></li>`}
+        <li><span>${link('https://github.com/settings/personal-access-tokens/new?name=Budget+Ledger&contents=write', 'Create an access key')}. Choose an expiration date. Under Repository access, pick <b>Only select repositories</b> and choose ${old ? `<b>${esc(old.repo.split('/')[1])}</b>` : 'the new one'}. Under Permissions, set <b>Contents</b> to <b>Read and write</b>.</span></li>
+        <li><span>Copy the key and paste it below.</span></li></ol>
+        ${field('Repository', 'repo', old?.repo, 'placeholder="your-github-name/budget-data" autocapitalize="off" spellcheck="false"')}${secret('Access key', 'token', 'placeholder="github_pat_…"')}${old ? '' : pinField('PIN for adding devices')}`,
+      onSave: async f => {
+        const repo = f.repo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/(\.git)?\/*$/, ''), token = f.token.trim();
+        if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Enter the repository as name/repository, for example your-github-name/budget-data.');
+        if (/^gh[a-z]_/.test(token)) throw new Error('That key can open all your repositories. Create a fine-grained one, limited to this repository. It starts with github_pat_.');
+        if (!/^github_pat_\w{20,}$/.test(token)) throw new Error('Paste the whole access key. It starts with github_pat_.');
+        const pin = old ? old.pin : pinOf(f.pin);
+        await checkRepo(syncHost(), { repo, token });
+        const keep = old?.repo === repo ? old : { base: {}, seen: [] };
+        localStorage.setItem(SYNC, JSON.stringify({ ...keep, repo, token, pin, etag: null }));
+        showSync({ s: '' }); setTimeout(() => { render(); runSync(true); });
+      },
+    });
+  },
+  join() {
+    openForm({
+      title: 'Enter a setup code', save: 'Open budget',
+      body: `<p>On a connected device, go to <b>Settings</b>, then <b>Add a device</b>, to get the code.</p><label class="f"><span>Setup code</span><textarea name="code" rows="4" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="BL1-…"></textarea></label>${pinField('PIN')}${db ? '<p class="small muted">This device already has a budget. It will be combined with the shared one, and you will be asked about months that differ.</p>' : ''}`,
+      onSave: async f => {
+        const pin = pinOf(f.pin), { repo, token } = await openCode(f.code, pin);
+        await checkRepo(syncHost(), { repo, token });
+        localStorage.setItem(SYNC, JSON.stringify({ repo, token, pin, base: {}, seen: [] }));
+        showSync({ s: '' }); say('Opening the shared budget…');
+        setTimeout(async () => { render(); await runSync(true); if (!db) say(syncText()); else say('This device is connected'); });
+      },
+    });
+  },
+  async adddevice() {
+    const m = syncMeta(); say('Making the setup code…');
+    const code = await makeCode(m, m.pin); toast.textContent = '';
+    openForm({
+      title: 'Add a device', save: 'Done', info: true, onSave: () => {},
+      body: `<ol class="steps"><li><span>Send this code to the other device.</span></li><li><span>Open the app there and tap <b>Enter a setup code</b>. On iPhone, add the app to the Home Screen first and do it there.</span></li><li><span>Paste the code and enter your PIN.</span></li></ol>
+        <label class="f"><span>Setup code</span><textarea rows="4" readonly>${esc(code)}</textarea></label><p><button type="button" class="btn" data-copy>Copy code</button></p>
+        <div class="warn"><p><b>Send it only to people you share the budget with.</b> Send the PIN separately, and delete the message once the device is connected.</p></div>`,
+      setup: form => {
+        const b = form.querySelector('[data-copy]'), t = form.querySelector('textarea');
+        t.onfocus = () => t.select();
+        b.onclick = async () => { try { await navigator.clipboard.writeText(code); b.textContent = 'Copied'; } catch { t.focus(); b.textContent = 'Press and hold the code to copy it'; } };
+      },
+    });
+  },
+  pin() {
+    openForm({ title: 'Change PIN', body: `${pinField('New PIN')}<p class="small muted">Devices that are already connected are not affected. Codes you made earlier still use the old PIN.</p>`, onSave: f => { syncHost().saveMeta({ pin: pinOf(f.pin) }); say('PIN changed'); } });
+  },
+  disconnect() {
+    openForm({ title: 'Disconnect this device?', danger: true, save: 'Disconnect', body: '<p>The budget stays on this device, but changes will no longer be sent or received. To connect again, you will need a setup code or an access key.</p>', onSave: () => { localStorage.removeItem(SYNC); showSync({ s: '' }); render(); say('This device is disconnected'); } });
+  },
+});
+
 /* ---------- events ---------- */
 const ACTS = {
   ...FORMS,
@@ -654,13 +788,14 @@ const ACTS = {
   newmonth: () => { const id = shiftMonth(cur, 1); commit(`${monthName(id)} started`, () => { db.months[id] = rollMonth(db.months[cur]); cur = id; }); scrollTo(0, 0); },
   sheettab: d => { cur = d.id; render(); },
   addsheet: () => { cur = monthIds(db).at(-1); ACTS.newmonth(); },
-  undo: () => { if (!undo) return; localStorage.setItem(KEY, undo); db = load(); undo = null; cur = undoMonth; render(); say('Undone'); },
+  undo: () => { if (!undo) return; localStorage.setItem(KEY, undo); db = load(); undo = null; cur = undoMonth; render(); say('Undone'); queueSync(); },
   report: d => { report = d.report; render(); scrollTo(0, 0); },
   print: () => print(),
   table: () => { asTable = !asTable; render(); },
   import: () => $('#xlsx').click(),
   restore: () => $('#json').click(),
   backup: () => { const y = backupYear(); download(`budget-backup-${y}-${stamp()}.json`, JSON.stringify(onlyYear(db, y)), 'application/json'); backedUp(); render(); },
+  syncnow: () => runSync(true),
   excel: () => saveWorkbook(),
   excelAll: () => saveWorkbook(true),
 };
@@ -692,7 +827,15 @@ addEventListener('beforeprint', () => { if (db && view === 'trends' && report ==
 addEventListener('afterprint', () => { document.title = 'Budget Ledger'; });
 addEventListener('storage', e => { if (e.key === KEY) { db = load(); undo = null; render(); } });
 
+/* Sync on opening, on coming back, when online again, and once a minute while the app is on screen. */
+const wake = () => { if (!document.hidden) queueSync(200); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) { if (syncTimer) runSync(); } else wake(); });
+addEventListener('online', wake);
+addEventListener('offline', () => { if (syncMeta()) showSync({ s: 'offline' }); });
+setInterval(wake, 60000);
+
 render();
+wake();
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   // Look for a new version on opening and on returning to the app. sw.js reloads the page once it is installed.
   navigator.serviceWorker.register('sw.js').then(r => {

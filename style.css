@@ -127,6 +127,12 @@ dialog p { margin-bottom: 14px; }
 .f > span, legend { display: block; font-size: .9375rem; font-weight: 600; margin-bottom: 4px; padding: 0; }
 .f input, .f select, .split input, .split select { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--ink2); border-radius: 8px; background: var(--surface); }
 fieldset { border: 0; padding: 0; margin: 0 0 14px; min-width: 0; }
+.f textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--ink2); border-radius: 8px; background: var(--surface); color: inherit; font: .9375rem/1.45 ui-monospace, Consolas, monospace; resize: vertical; overflow-wrap: anywhere; }
+dialog a { color: var(--in); font-weight: 600; }
+.note .btn { margin-left: 6px; color: var(--ink); }
+.vs { margin-bottom: 16px; }
+.vs th:first-child, .vs td:first-child { padding-left: 0; }
+.vs th:last-child, .vs td:last-child { padding-right: 0; }
 .seg { display: flex; border: 1px solid var(--ink2); border-radius: 8px; overflow: hidden; }
 .seg label { flex: 1; position: relative; }
 .seg label + label { border-left: 1px solid var(--ink2); }
