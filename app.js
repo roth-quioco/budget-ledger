@@ -19,7 +19,7 @@ const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(
 /* ---------- state ---------- */
 const syncMeta = () => { try { return JSON.parse(localStorage.getItem(SYNC)); } catch { return null; } };
 const load = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
-let db = load(), all = {}, view = 'month', cur = null, range = 12, asTable = false, report = 'trends', year = null, versus = null, undo = null, undoMonth = null, toastTimer;
+let db = load(), all = {}, view = 'month', cur = null, range = 12, asTable = false, report = 'trends', year = null, versus = null, filter = 'all', undo = null, undoMonth = null, toastTimer;
 
 function pickMonth() {
   const ids = monthIds(db);
@@ -50,8 +50,17 @@ const ICON = {
   cash: '<path d="M3 7h18v10H3z"/><circle cx="12" cy="12" r="2.5"/><path d="M6 10v4M18 10v4"/>',
   pay: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/>',
   trends: '<path d="M4 4v16h16M8 15l4-5 3 3 5-7"/>',
+  in: '<path d="M17 7 7 17M8 8v9h9"/>',
+  out: '<path d="M7 17 17 7M7 7h10v10"/>',
+  net: '<path d="M7 4v16M3.5 7.5 7 4l3.5 3.5M17 20V4M13.5 16.5 17 20l3.5-3.5"/>',
+  wait: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  bank: '<path d="M4 9.5 12 5l8 4.5zM6 10v7M10 10v7M14 10v7M18 10v7M4 19.5h16"/>',
+  save: '<path d="M4 8h16v11H4zM4 8l11-3.5V8M15.5 13.5h1"/>',
+  people: '<circle cx="9" cy="9" r="3"/><path d="M3.5 19c.5-3.5 2.5-5 5.5-5s5 1.5 5.5 5M15.5 6.5a3 3 0 0 1 0 5M17 14.5c2 .5 3.2 2 3.5 4.5"/>',
   more: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
 };
+const ic = k => `<span class="ic"><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg></span>`;
+const SECTION_ICON = { Income: 'in', Savings: 'save', Payables: 'people', Expenses: 'pay' };
 const CHEV = d => `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${d < 0 ? 'M10 3 5 8l5 5' : 'M6 3l5 5-5 5'}"/></svg>`;
 const TABS = [['month', 'Overview'], ['sheet', 'Excel view'], ['cash', 'Cash'], ['pay', 'Payables'], ['trends', 'Reports'], ['more', 'Settings']];
 
@@ -83,16 +92,35 @@ function ledgerRow(m, r) {
 function spark() {
   const ids = monthIds(db).filter(i => i <= cur).slice(-12), v = ids.map(i => all[i].closeTotal);
   if (v.length < 3) return '';
-  const lo = Math.min(...v), span = Math.max(...v) - lo || 1, pt = (n, i) => [4 + i * 192 / (v.length - 1), 50 - (n - lo) / span * 42];
-  const [ex, ey] = pt(v.at(-1), v.length - 1);
-  return `<div class="spark"><svg viewBox="0 0 204 58" aria-hidden="true"><path d="${v.map((n, i) => (i ? 'L' : 'M') + pt(n, i).join(' ')).join('')}"/><circle cx="${ex}" cy="${ey}" r="4"/></svg><span>${plus(r2(v.at(-1) - v[0]))} since ${monthName(ids[0])}</span></div>`;
+  const lo = Math.min(...v), span = Math.max(...v) - lo || 1, pt = (n, i) => [6 + i * 308 / (v.length - 1), 66 - (n - lo) / span * 58];
+  const [ex, ey] = pt(v.at(-1), v.length - 1), line = v.map((n, i) => (i ? 'L' : 'M') + pt(n, i).join(' ')).join('');
+  return `<div class="spark"><svg viewBox="0 0 320 76" aria-hidden="true"><path class="ar" d="${line}V76H6Z"/><path class="ln" d="${line}"/><circle cx="${ex}" cy="${ey}" r="4.5"/></svg><span>${plus(r2(v.at(-1) - v[0]))} since ${monthName(ids[0])}</span></div>`;
 }
-const cashSheet = m => `<section class="sheet"><header><h2>Cash transactions</h2><button class="btn sm" data-act="cash" aria-label="Add cash transaction">${ADD}</button></header>
+/** Money in and out of a month. Transfers between accounts cancel out inside a row, so they count as neither. */
+function inOut(id) {
+  const m = db.months[id], nets = m.rows.map(r => Object.values(rowPosts(m, r)).reduce((a, b) => a + b, 0));
+  const flow = k => r2(nets.filter(n => n * k > 0).reduce((a, b) => a + b, 0));
+  return [flow(1), r2(-flow(-1))];
+}
+/** "↑ 4% from Nov", green when the change is good for the budget. */
+function versusLast(now, before, moreIsGood) {
+  const id = shiftMonth(cur, -1), name = monthName(id).slice(0, 3);
+  // An unfinished month against a full one would look like a big drop.
+  if (cur > today() || db.months[cur].rows.some(r => isPending(db.months[cur], r))) return 'Posted so far';
+  if (!db.months[id]) return 'First month';
+  if (!before) return `None in ${name}`;
+  const p = Math.round((now - before) / before * 100);
+  if (!p) return `Same as ${name}`;
+  return `<span class="chg ${p > 0 === moreIsGood ? 'up' : 'down'}"><svg viewBox="0 0 12 12" role="img" aria-label="${p > 0 ? 'Up' : 'Down'}"><path d="${p > 0 ? 'M6 10.5v-9M2.5 5 6 1.5 9.5 5' : 'M6 1.5v9M2.5 7 6 10.5 9.5 7'}"/></svg>${whole.format(Math.abs(p))}%</span> from ${name}`;
+}
+const tile = (icon, title, value, note) => `<section class="tile"><header>${ic(icon)}<span>${title}</span></header><div><b class="num">${value}</b><p>${note}</p></div></section>`;
+const greeting = () => { const h = new Date().getHours(); return `Good ${h < 12 ? 'morning' : h < 18 ? 'afternoon' : 'evening'}`; };
+const cashSheet = m => `<section class="sheet"><header>${ic('cash')}<h2>Cash transactions</h2><button class="btn sm" data-act="cash" aria-label="Add cash transaction">${ADD}</button></header>
   ${m.cash.map(x => `<div class="row"><button class="open" data-act="cash" data-id="${x.id}"><span class="lab">${esc(x.desc || 'No description')}</span><span class="num">${bare(x.amount)}</span></button></div>`).join('') || '<p class="empty">No cash spending this month.</p>'}
   <div class="sum"><span>Total</span><span class="num">${bare(r2(m.cash.reduce((t, x) => t + x.amount, 0)))}</span></div></section>`;
 const paySheet = (m, key, title) => {
   const t = k => bare(r2(m[key].reduce((s, x) => s + x[k], 0)));
-  return `<section class="sheet"><header><h2>${title}</h2><button class="btn sm" data-act="payable" data-key="${key}" aria-label="Add to ${title}">${ADD}</button></header>
+  return `<section class="sheet"><header>${ic('people')}<h2>${title}</h2><button class="btn sm" data-act="payable" data-key="${key}" aria-label="Add to ${title}">${ADD}</button></header>
   <div class="pay head"><span>Description</span><span>${esc(db.people[0])}</span><span>${esc(db.people[1])}</span></div>
   ${m[key].map(x => `<div class="row"><button class="open pay" data-act="payable" data-key="${key}" data-id="${x.id}"><span class="lab">${esc(x.desc || 'No description')}</span><span class="num">${bare(x.a)}</span><span class="num">${bare(x.b)}</span></button></div>`).join('') || '<p class="empty">Nothing listed.</p>'}
   <div class="sum pay"><span>Total</span><span class="num">${t('a')}</span><span class="num">${t('b')}</span></div></section>`;
@@ -181,27 +209,33 @@ const trendIds = () => {
 const VIEWS = {
   month() {
     const m = db.months[cur], c = all[cur], isLast = cur === monthIds(db).at(-1);
-    // Transfers between accounts cancel out inside a row, so they count as neither in nor out.
-    const nets = m.rows.map(r => Object.values(rowPosts(m, r)).reduce((a, b) => a + b, 0));
-    const flow = k => r2(nets.filter(n => n * k > 0).reduce((a, b) => a + b, 0));
+    const [inn, out] = inOut(cur), last = db.months[shiftMonth(cur, -1)] ? inOut(shiftMonth(cur, -1)) : [0, 0];
     const waiting = m.rows.filter(r => isPending(m, r)).length;
     const colSum = (rows, a) => r2(rows.reduce((t, r) => t + (rowPosts(m, r)[a] || 0), 0));
-    return `<header class="top"><h1>Overview</h1>${picker()}</header>
+    const count = s => m.rows.filter(r => r.section === s).length, held = m.accounts.reduce((t, a) => t + Math.max(0, c.close[a]), 0);
+    const chips = [['all', 'All'], ...SECTIONS.filter(s => s !== 'Savings' || count(s)).map(s => [s, s, count(s)]), ...(waiting ? [['wait', 'Not posted', waiting]] : [])];
+    if (!chips.some(x => x[0] === filter)) filter = 'all';
+    return `<header class="top"><div><p class="hi">${greeting()}</p><h1>Overview</h1></div>${picker()}</header>
       <div id="syncNote">${syncNote()}</div>
-      <section class="hero" aria-label="Summary">
-        <div class="lead"><p>Total balance</p><div class="total num">${peso(c.closeTotal)}</div></div>${spark()}
-        <dl class="flow"><div><dt>Money in</dt><dd class="num">${bare(flow(1))}</dd></div><div><dt>Money out</dt><dd class="num">${bare(flow(-1))}</dd></div><div><dt>Net change</dt><dd class="num">${bare(c.net)}</dd></div></dl>
-      </section>
-      <section class="accts" aria-label="Accounts">${m.accounts.map(a => { const d = r2(c.close[a] - c.open[a]); return `<div><span>${esc(a)}</span><b class="num">${bare(c.close[a])}</b><span class="num chg ${tone(d)}">${d ? `${d > 0 ? '+' : ''}${bare(d)}` : 'No change'}</span></div>`; }).join('')}</section>
-      ${waiting ? `<p class="note"><b>${waiting} ${waiting === 1 ? 'entry is' : 'entries are'} not posted yet.</b> The balance will change by ${plus(c.pending)} once posted.</p>` : ''}
+      <div class="dash"><section class="hero" aria-label="Total balance"><div><p>Total balance</p><div class="total num">${peso(c.closeTotal)}</div></div>${spark()}</section>
+      <div class="tiles">${tile('in', 'Money in', bare(inn), versusLast(inn, last[0], true))}${tile('out', 'Money out', bare(out), versusLast(out, last[1], false))}
+        ${tile('net', 'Net change', (c.net > 0 ? '+' : '') + bare(c.net), `Opened at <span class="num">${bare(c.openTotal)}</span>`)}
+        ${tile('wait', 'Not posted', waiting, waiting ? `<span class="num">${plus(c.pending)}</span> once posted` : 'Everything is posted')}</div></div>
+      <h2 class="h">Accounts</h2>
+      <section class="accts" aria-label="Accounts">${m.accounts.map(a => {
+        const d = r2(c.close[a] - c.open[a]), share = held ? Math.max(0, c.close[a]) / held * 100 : 0;
+        return `<div class="acct">${ic('bank')}<span>${esc(a)}</span><b class="num">${bare(c.close[a])}</b><div class="bar" aria-hidden="true"><i style="width:${share}%"></i></div><span class="d num ${tone(d)}">${d ? `${d > 0 ? '+' : ''}${bare(d)}` : 'No change'}</span><small>${share && share < 1 ? 'Under 1' : Math.round(share)}% of total</small></div>`;
+      }).join('')}</section>
+      <h2 class="h">Entries</h2>
+      <div class="chips" role="group" aria-label="Show entries">${chips.map(([k, t, n]) => `<button data-act="filter" data-filter="${k}" aria-pressed="${k === filter}">${n === undefined ? '' : `<span>${n}</span>`}${t}</button>`).join('')}</div>
       <div class="cols"><div class="${m.accounts.length < 5 ? 'grid' : ''}" style="--n:${m.accounts.length}">
       ${SECTIONS.map(s => {
-        const rows = m.rows.filter(r => r.section === s);
-        if (s === 'Savings' && !rows.length) return '';
-        return `<section class="sheet"><header><h2>${s}</h2>${s === 'Payables' ? '' : `<button class="btn sm" data-act="row" data-section="${s}" aria-label="Add to ${s}">${ADD}</button>`}</header>
+        const only = filter === 'wait', rows = m.rows.filter(r => r.section === s && (!only || isPending(m, r)));
+        if ((s === 'Savings' || only) && !rows.length || !['all', 'wait', s].includes(filter)) return '';
+        return `<section class="sheet"><header>${ic(SECTION_ICON[s])}<h2>${s}</h2>${s === 'Payables' || only ? '' : `<button class="btn sm" data-act="row" data-section="${s}" aria-label="Add to ${s}">${ADD}</button>`}</header>
         ${rows.length ? `<div class="colhead" aria-hidden="true"><span>Description</span>${m.accounts.map(a => `<span>${esc(a)}</span>`).join('')}</div>` : ''}
         ${rows.map(r => ledgerRow(m, r)).join('') || '<p class="empty">Nothing here yet.</p>'}
-        <div class="sum"><span>Total ${s.toLowerCase()}</span><span class="num amt">${bare(c.flow[s])}</span>${m.accounts.map(a => `<span class="num cell">${bare(colSum(rows, a))}</span>`).join('')}</div></section>`;
+        ${only ? '' : `<div class="sum"><span>Total ${s.toLowerCase()}</span><span class="num amt">${bare(c.flow[s])}</span>${m.accounts.map(a => `<span class="num cell">${bare(colSum(rows, a))}</span>`).join('')}</div>`}</section>`;
       }).join('')}
       ${isLast ? `<button class="btn pri" data-act="newmonth">Start ${monthName(shiftMonth(cur, 1))}</button>` : ''}
       </div><div class="wide">${cashSheet(m)}${paySheet(m, 'payThis', 'Payables this month')}</div></div>`;
@@ -329,7 +363,7 @@ function drawChart(el) {
   s += ids.map((id, i) => (n - 1 - i) % every ? '' : `<text x="${Math.min(x(i), W - 26)}" y="${H - 6}" text-anchor="middle">${monthName(id).replace(' 20', " '")}</text>`).join('');
   if (line) {
     const d = vals.map((v, i) => `${i ? 'L' : 'M'}${x(i)} ${y(v)}`).join('');
-    s += `<path d="${d}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    s += `<path d="${d}V${H - B}H${x(0)}Z" fill="var(--s1)" opacity=".1"/><path d="${d}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
       <circle cx="${x(n - 1)}" cy="${y(vals[n - 1])}" r="5" fill="var(--s1)" stroke="var(--surface)" stroke-width="2"/>`;
   } else {
     const w = Math.max(1, Math.min(24, band - 2)), y0 = y(0);
@@ -789,6 +823,7 @@ const ACTS = {
   sheettab: d => { cur = d.id; render(); },
   addsheet: () => { cur = monthIds(db).at(-1); ACTS.newmonth(); },
   undo: () => { if (!undo) return; localStorage.setItem(KEY, undo); db = load(); undo = null; cur = undoMonth; render(); say('Undone'); queueSync(); },
+  filter: d => { const x = $('.chips').scrollLeft; filter = d.filter; render(); $('.chips').scrollLeft = x; },
   report: d => { report = d.report; render(); scrollTo(0, 0); },
   print: () => print(),
   table: () => { asTable = !asTable; render(); },
@@ -805,7 +840,7 @@ document.addEventListener('click', e => {
   const { act, by } = b.dataset;
   ACTS[act](b.dataset);
   // render() replaces the button that was pressed; keep keyboard focus on its replacement.
-  if (!b.isConnected && !dlg.open) document.querySelector(`[data-act="${act}"]${by ? `[data-by="${by}"]` : ''}${act === 'tab' ? '[aria-current]' : act === 'report' ? '[aria-pressed=true]' : act === 'sheettab' ? '[aria-current]' : ''}`)?.focus({ preventScroll: true });
+  if (!b.isConnected && !dlg.open) document.querySelector(`[data-act="${act}"]${by ? `[data-by="${by}"]` : ''}${act === 'tab' ? '[aria-current]' : act === 'report' || act === 'filter' ? '[aria-pressed=true]' : act === 'sheettab' ? '[aria-current]' : ''}`)?.focus({ preventScroll: true });
 });
 /* Excel view: select with the mouse or arrow keys; double-click, Enter or F2 opens the entry. */
 const editCell = () => { const d = currentCell(); if (d) ACTS[d.act](d); else say('Nothing to edit in this cell. Totals are worked out for you.'); };
